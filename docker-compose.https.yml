@@ -1,0 +1,32 @@
+# Added on top of docker-compose.yml by COMPOSE_FILE in .env. Needs Docker Compose 2.24.4 or newer.
+# The site is https://DOMAIN and Studio https://studio.DOMAIN.
+x-domain: &domain
+  SITE_DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+
+services:
+  meowtube-media:
+    environment: *domain
+  # Caddy is now the only way in.
+  meowtube-web:
+    environment: *domain
+    ports: !reset []
+  meowtube-studio-web:
+    environment: *domain
+    ports: !reset []
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    ports:
+      - "${BIND:-127.0.0.1}:80:80"
+      - "${BIND:-127.0.0.1}:443:443"
+
+volumes:
+  caddy-data:
+  caddy-config:

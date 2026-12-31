@@ -1,0 +1,8 @@
+# HTTPS in front of the two sites (see docker-compose.https.yml). Caddy gets and renews the certificates.
+{$DOMAIN} {
+	reverse_proxy meowtube-web:3000
+}
+
+studio.{$DOMAIN} {
+	reverse_proxy meowtube-studio-web:3001
+}

@@ -1,0 +1,7 @@
+# Only the app goes into the image: never the local database or uploaded videos.
+*
+!package.json
+!src
+!data
+data/*
+!data/studio

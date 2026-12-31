@@ -1,0 +1,9 @@
+{
+	"name": "meowtube",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"start": "bun src/server.ts",
+		"admin": "bun src/make-admin.ts"
+	}
+}

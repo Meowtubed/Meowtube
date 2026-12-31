@@ -1,0 +1,5 @@
+data/*
+!data/studio/
+media/
+node_modules/
+.env

@@ -1,0 +1,56 @@
+x-app: &app
+  build: .
+  image: meowtube
+  restart: unless-stopped
+  depends_on:
+    meowtube-db:
+      condition: service_healthy
+  volumes:
+    - media:/app/media
+
+x-env: &env
+  DATABASE_URL: postgresql://meowtube@meowtube-db:5432/meowtube
+  PGPASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env and set it}
+  MEDIA_URL: http://meowtube-media:3002
+
+services:
+  meowtube-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: meowtube
+      POSTGRES_DB: meowtube
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env and set it}
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "meowtube"]
+      interval: 3s
+      retries: 20
+
+  meowtube-media:
+    <<: *app
+    environment:
+      <<: *env
+      SERVICE: media
+
+  # The browser must reach these two on the same ports the services listen on.
+  meowtube-web:
+    <<: *app
+    environment:
+      <<: *env
+      SERVICE: web
+    ports:
+      - "${BIND:-127.0.0.1}:3000:3000"
+
+  meowtube-studio-web:
+    <<: *app
+    environment:
+      <<: *env
+      SERVICE: studio
+    ports:
+      - "${BIND:-127.0.0.1}:3001:3001"
+
+volumes:
+  db:
+  media:
