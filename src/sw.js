@@ -36,7 +36,7 @@ async function load(request) {
 	const timer = setTimeout(() => controller.abort(), 20000);
 	try {
 		const response = await fetch(request, { signal: controller.signal });
-		if (![502, 503, 504].includes(response.status)) return response;
+		if (![502, 503, 504].includes(response.status) || response.headers.has("x-maintenance")) return response;
 	} catch {
 		// Unreachable: fall through to the offline screen.
 	} finally {

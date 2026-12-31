@@ -1,5 +1,6 @@
 // What Studio's video details page sets beyond title, description and visibility.
 // Stored in the shape Studio reads back, so a saved value shows up again as it was.
+import { settings as instance } from "./settings";
 import { db } from "./db";
 
 export type VideoSettings = {
@@ -68,4 +69,4 @@ export function saveSettings(videoId: string, body: Record<string, any>) {
 }
 
 // Made-for-kids videos take no comments, as on YouTube.
-export const commentsOff = (settings: VideoSettings) => settings.commentSettings?.commentsEnabledState === "VIDEO_COMMENTS_ENABLED_STATE_OFF" || settings.mfkSettings?.effectiveMfk === "VIDEO_MADE_FOR_KIDS_MFK";
+export const commentsOff = (settings: VideoSettings) => !instance().comments || settings.commentSettings?.commentsEnabledState === "VIDEO_COMMENTS_ENABLED_STATE_OFF" || settings.mfkSettings?.effectiveMfk === "VIDEO_MADE_FOR_KIDS_MFK";

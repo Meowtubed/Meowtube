@@ -1,6 +1,9 @@
 import { isStudio } from "./origins";
-import { adminRoute } from "./admin";
-import { localRoute } from "./local-app";
+import { adminRoute, isStaff } from "./admin";
+import { backUpIfDue } from "./backups";
+import { clientAddress, limited } from "./limits";
+import { currentUser, localRoute, maintenancePage } from "./local-app";
+import { settings } from "./settings";
 import { patchAppScript, youtubeRoute } from "./youtube-client";
 
 const port = Number(Bun.env.PORT ?? 3000);
@@ -96,8 +99,14 @@ async function proxy(request: Request, localOrigin: string): Promise<Response> {
 
 if (port === studioPort) throw new Error("PORT and STUDIO_PORT must be different.");
 
-async function fetchRequest(request: Request): Promise<Response> {
+// Only video uploads may be large, and those go straight to disk. Everything else is read into memory.
+const MAX_OTHER_BODY = 20 * 1024 * 1024;
+// Above the largest upload limit the admin panel accepts.
+const MAX_BODY = 51 * 1024 ** 3;
+
+async function fetchRequest(request: Request, server: { requestIP(request: Request): { address: string } | null }): Promise<Response> {
 	const url = new URL(request.url);
+	const address = clientAddress(server.requestIP(request)?.address ?? "", request.headers.get("x-forwarded-for"));
 	// Behind an HTTPS proxy the request arrives as HTTP. Origin checks, cookies and links need the address the browser used.
 	if (url.protocol === "http:" && request.headers.get("x-forwarded-proto") === "https") {
 		url.protocol = "https:";
@@ -106,10 +115,24 @@ async function fetchRequest(request: Request): Promise<Response> {
 	if (url.pathname === "/healthz") return new Response("ok");
 	// Studio's footer links (terms, policies, copyright) are youtube.com pages; send them there.
 	if (request.method === "GET" && /^\/(t|yt)\//.test(url.pathname)) return Response.redirect(`${youtubeOrigin}${url.pathname}${url.search}`, 302);
+	const upload = request.method === "POST" && (url.pathname === "/api/videos" || /^\/upload\/studio\/[0-9a-f-]{36}$/i.test(url.pathname));
+	if (!upload && (request.headers.has("transfer-encoding") || Number(request.headers.get("content-length") ?? 0) > MAX_OTHER_BODY)) return new Response("That request is too large.", { status: 413 });
 	try {
+		// The media service is only reached through web and Studio, which have already counted the request.
+		if (service !== "media" && limited(request.method, url.pathname, address)) return Response.json({ error: "Too many tries. Wait a few minutes and try again." }, { status: 429 });
+		const { maintenance, maintenanceMessage } = settings();
+		// Staff can still sign in and get to the admin panel.
+		if (maintenance && !/^\/(login|logout|admin|api\/sessions)(\/|$)/.test(url.pathname)) {
+			const user = await currentUser(request);
+			if (!user || !isStaff(user.id)) return maintenancePage(maintenanceMessage);
+		}
 		const media = /^\/(media|thumb|upload\/studio|channel_image_upload|post-image-upload)(\/|$)/.test(url.pathname) || (request.method === "POST" && url.pathname === "/api/videos");
 		// The Host header goes along, so the media service sees the address the browser used.
-		if (media && mediaUrl) return await fetch(new URL(`${url.pathname}${url.search}`, mediaUrl), { method: request.method, headers: request.headers, body: request.body, redirect: "manual", decompress: false });
+		if (media && mediaUrl) {
+			// Sent whole unless it is an upload, so it arrives with its length.
+			const body = upload || !request.body ? request.body : await request.arrayBuffer();
+			return await fetch(new URL(`${url.pathname}${url.search}`, mediaUrl), { method: request.method, headers: request.headers, body, redirect: "manual", decompress: false, timeout: false } as RequestInit);
+		}
 		if (service === "media") return (media && await localRoute(request, url.origin)) || new Response("Not found", { status: 404 });
 		const admin = isStudio(url) ? undefined : await adminRoute(request);
 		if (admin) return admin;
@@ -130,6 +153,13 @@ async function fetchRequest(request: Request): Promise<Response> {
 const listeners = { web: [port], studio: [studioPort], media: [Number(Bun.env.MEDIA_PORT ?? 3002)], all: [port, studioPort] }[service];
 if (!listeners) throw new Error(`SERVICE must be web, studio, media or all, not "${service}".`);
 for (const listen of listeners) {
-	Bun.serve({ hostname, port: listen, fetch: fetchRequest });
+	Bun.serve({ hostname, port: listen, fetch: fetchRequest, maxRequestBodySize: MAX_BODY });
 	console.log(`MeowTube ${service === "all" ? (listen === studioPort ? "Studio" : "site") : service} listening at http://${hostname}:${listen}`);
+}
+
+// One service makes the backups, so two don't race.
+if (service === "all" || service === "media") {
+	const backup = () => void backUpIfDue().catch((error) => console.error("Backup failed", error));
+	backup();
+	setInterval(backup, 10 * 60_000);
 }

@@ -1,5 +1,6 @@
 // Views, likes, comments and subscriptions.
 import { today } from "./metrics";
+import { hasBlockedWord, settings } from "./settings";
 import { db } from "./db";
 
 export type Rating = "LIKE" | "DISLIKE" | "INDIFFERENT";
@@ -67,13 +68,13 @@ export const hiddenUsers = (channelUserId: string) => db.query("SELECT u.id, u.u
 export const unhideUser = (channelUserId: string, userId: string) => db.query("DELETE FROM hidden_users WHERE channel_user_id = ? AND user_id = ?").run(channelUserId, userId);
 
 // Play money: a view by someone else on a Partner's video pays one MeowCoin. It cannot be bought, sent, spent or cashed out.
-export const payView = (ownerId: string, viewerId: string) => db.query("UPDATE users SET coins = coins + 1 WHERE id = ? AND partner = 1 AND id != ?").run(ownerId, viewerId);
+export const payView = (ownerId: string, viewerId: string) => settings().coins && db.query("UPDATE users SET coins = coins + 1 WHERE id = ? AND partner = 1 AND id != ?").run(ownerId, viewerId);
 export const wallet = (userId: string) => db.query("SELECT coins, partner FROM users WHERE id = ?").get(userId) as { coins: number; partner: number };
 export const commentById = (commentId: string) => db.query(`${COMMENT.replace("parent_id", "parent_id, video_id")} WHERE id = ?`).get(commentId) as (Comment & { video_id: string }) | null;
 
 export function addComment(videoId: string, userId: string, text: unknown, parentId: string | null = null): Comment | null {
 	const body = typeof text === "string" ? text.trim() : "";
-	if (!body || body.length > 10_000) return null;
+	if (!body || body.length > 10_000 || !settings().comments || hasBlockedWord(body)) return null;
 	const comment = { id: crypto.randomUUID(), user_id: userId, body, created_at: new Date().toISOString(), parent_id: parentId };
 	db.query("INSERT INTO comments (id, video_id, user_id, body, created_at, parent_id) VALUES (?, ?, ?, ?, ?, ?)").run(comment.id, videoId, userId, body, comment.created_at, parentId);
 	return comment;

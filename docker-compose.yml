@@ -7,6 +7,7 @@ x-app: &app
       condition: service_healthy
   volumes:
     - media:/app/media
+    - backups:/app/data/backups
 
 x-env: &env
   DATABASE_URL: postgresql://meowtube@meowtube-db:5432/meowtube
@@ -54,3 +55,4 @@ services:
 volumes:
   db:
   media:
+  backups:

@@ -1,6 +1,7 @@
 {
 	"name": "meowtube",
 	"private": true,
+	"license": "AGPL-3.0-only",
 	"type": "module",
 	"scripts": {
 		"start": "bun src/server.ts",

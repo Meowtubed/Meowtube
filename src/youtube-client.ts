@@ -5,13 +5,14 @@ import offlineScreen from "./offline.js" with { type: "text" };
 import offlineWorker from "./sw.js" with { type: "text" };
 import videoPicker from "./video-picker.js" with { type: "text" };
 import { db, mediaDirectory } from "./db";
+import { sourceUrl, settings } from "./settings";
 import { currentUser, type UserRow, type VideoRow } from "./local-app";
 import { addComment, addView, deleteComment, createPlaylist, hiddenFrom, playlist, playlistsOf, watchLaterId, playlistVideoIds, report, REPORT_REASONS, setInPlaylist, setNotInterested, ownerAction, hiddenUsers, payView, wallet, commentById, commentCount, commentLikes, likeComment, likedComment, markSeen, notifications, repliesTo, replyCount, unseenCount, commentsOn, isSubscribed, likeCount, rate, rating, setSubscribed, subscriberCount, subscriptionsOf, type Comment, type CommentSort } from "./social";
 import { addImpression, addWatch } from "./metrics";
 import { countVisit, countWatched } from "./audience";
 import { STRIKE_KINDS, strikesOf, uploadBlock, blockedFor, countryCodes, legalBlocksOn, removalOf, viewerCountry } from "./strikes";
 import { avatar, imageUrl, localChannelId } from "./studio-client";
-import { isAdmin, LOGO } from "./admin";
+import { isAdmin, isStaff, LOGO } from "./admin";
 import { commentsOff, videoSettings } from "./video-settings";
 import { addPost, archivePost, channelOf, deletePost, extraOf, optionImage, postById, postImage, postsOn, ratePost, votePost, votes, type Post, type View } from "./posts";
 
@@ -21,7 +22,10 @@ const PUBLIC = `${LISTED} AND videos.privacy = 'VIDEO_PRIVACY_PUBLIC' AND users.
 type Channel = { id: string; username: string; display_name: string | null; handle: string | null; description: string; badge: string };
 
 function videos(where: string, ...args: string[]): VideoRow[] {
-	return db.query(`SELECT videos.*, users.username FROM videos JOIN users ON users.id = videos.user_id WHERE users.banned = 0 AND ${where} ORDER BY videos.created_at DESC LIMIT 200`).all(...args) as VideoRow[];
+	const rows = db.query(`SELECT videos.*, users.username FROM videos JOIN users ON users.id = videos.user_id WHERE users.banned = 0 AND ${where} ORDER BY videos.created_at DESC LIMIT 200`).all(...args) as VideoRow[];
+	// With Shorts turned off, they are ordinary videos.
+	if (!settings().shorts) for (const row of rows) row.is_short = 0;
+	return rows;
 }
 
 function channels(): Channel[] {
@@ -305,7 +309,7 @@ function accountMenu(user: UserRow, studio: string) {
 		sections: [
 			[link("Switch account", "SWITCH_ACCOUNTS", linkEndpoint("/login")), link("Sign out", "EXIT_TO_APP", linkEndpoint("/logout"))],
 			[link("Your channel", "ACCOUNT_BOX", channelEndpoint(me)), link("YouTube Studio", "CREATOR_STUDIO", linkEndpoint(`${studio}/studio`))],
-			[link("About you", "ACCOUNT_CIRCLE", linkEndpoint("/about-you")), ...(wallet(user.id).partner || wallet(user.id).coins ? [link(`MeowCoins: ${wallet(user.id).coins.toLocaleString("en-US")}`, "MONETIZATION_ON", linkEndpoint("/coins"))] : []), ...(hiddenUsers(user.id).length ? [link("Hidden users", "BLOCK", linkEndpoint("/hidden-users"))] : []), appearance(), ...(strikesOf(user.id).length ? [link("Channel violations", "FLAG", linkEndpoint("/violations"))] : []), ...(isAdmin(user.id) ? [link("Admin panel", "ADMIN_PANEL_SETTINGS", linkEndpoint("/admin"))] : [])],
+			[link("About you", "ACCOUNT_CIRCLE", linkEndpoint("/about-you")), ...(settings().coins && (wallet(user.id).partner || wallet(user.id).coins) ? [link(`MeowCoins: ${wallet(user.id).coins.toLocaleString("en-US")}`, "MONETIZATION_ON", linkEndpoint("/coins"))] : []), ...(hiddenUsers(user.id).length ? [link("Hidden users", "BLOCK", linkEndpoint("/hidden-users"))] : []), appearance(), ...(strikesOf(user.id).length ? [link("Channel violations", "FLAG", linkEndpoint("/violations"))] : []), ...(isStaff(user.id) ? [link(isAdmin(user.id) ? "Admin panel" : "Moderation", "ADMIN_PANEL_SETTINGS", linkEndpoint("/admin"))] : [])],
 		].map((items) => ({ multiPageMenuSectionRenderer: { items } })),
 	} } } }] };
 }
@@ -335,14 +339,16 @@ function playlistPage(id: string, viewer: UserRow | null) {
 
 function guide(user: UserRow | null, studio: string) {
 	const entry = (title: string, iconType: string, navigationEndpoint: object) => ({ guideEntryRenderer: { formattedTitle: text(title), icon: { iconType }, navigationEndpoint, accessibility: { accessibilityData: { label: title } }, isPrimary: true } });
-	const latest = videos(`${PUBLIC} AND videos.is_short = 1`)[0];
+	const latest = videos(`${PUBLIC} AND videos.is_short = 1`).find((row) => row.is_short);
 	const shorts = latest ? [entry("Shorts", "TAB_SHORTS_CAIRO", shortLink(latest.id))] : [];
 	const sections: object[] = [{ guideSectionRenderer: { items: [entry("Home", "TAB_HOME_CAIRO", homeEndpoint), ...shorts, entry("Subscriptions", "TAB_SUBSCRIPTIONS_CAIRO", subscriptionsEndpoint)] } }];
-	if (!user) return { items: sections };
+	const href = sourceUrl();
+	const source = { guideSectionRenderer: { items: [entry("Source", "OPEN_IN_NEW", { ...linkEndpoint(href), urlEndpoint: { url: href, target: "TARGET_NEW_WINDOW" } })] } };
+	if (!user) return { items: [...sections, source] };
 	sections.push({ guideSectionRenderer: { formattedTitle: text("You"), items: [entry("Your channel", "ACCOUNT_BOX", channelEndpoint(channel(user.id))), entry("Your videos", "MY_VIDEOS", linkEndpoint(`${studio}/studio`)), ...playlistsOf(user.id).map((list) => entry(list.title, list.title === "Watch later" ? "WATCH_LATER" : "PLAYLISTS", playlistEndpoint(list.id)))] } });
 	const followed = subscriptionsOf(user.id).map(channel);
 	if (followed.length) sections.push({ guideSectionRenderer: { formattedTitle: text("Subscriptions"), items: followed.map((c) => ({ guideEntryRenderer: { formattedTitle: text(c.name), thumbnail: images(c.photo), navigationEndpoint: channelEndpoint(c), isPrimary: false } })) } });
-	return { items: sections };
+	return { items: [...sections, source] };
 }
 
 const nudge = (message: string) => ({ richSectionRenderer: { content: { feedNudgeRenderer: { title: runs(message) } } } });
@@ -602,7 +608,7 @@ function channelPage(userId: string, viewer: UserRow | null, studio: string, req
 			banner: banner ? { imageBannerViewModel: { image: { sources: images(banner, 2048, 339).thumbnails }, style: "IMAGE_BANNER_STYLE_INSET" } } : undefined,
 		} } } },
 		metadata: { channelMetadataRenderer: { title: c.name, description: c.description, externalId: c.channelId, avatar: images(c.photo) } },
-		contents: { twoColumnBrowseResultsRenderer: { tabs: [channelTab("Home", "", "home"), channelTab("Videos", "/videos", "videos"), ...(rows.some((row) => row.is_short) ? [channelTab("Shorts", "/shorts", "shorts")] : []), ...(viewer || tab === "posts" || postsOn(userId).length ? [channelTab("Posts", "/posts", "posts")] : [])] } },
+		contents: { twoColumnBrowseResultsRenderer: { tabs: [channelTab("Home", "", "home"), channelTab("Videos", "/videos", "videos"), ...(rows.some((row) => row.is_short) ? [channelTab("Shorts", "/shorts", "shorts")] : []), ...(settings().posts && (viewer || tab === "posts" || postsOn(userId).length) ? [channelTab("Posts", "/posts", "posts")] : [])] } },
 		frameworkUpdates: entities({ key: stateKey, type: "subscriptionStateEntity", value: { subscribed } }),
 	};
 }
@@ -1298,7 +1304,11 @@ export async function youtubeRoute(request: Request, proxy: (request: Request, o
 	let sequence: object | undefined;
 	let reelId = url.pathname.match(/^\/shorts\/([\w-]+)$/)?.[1];
 	// A bare /shorts plays the newest one.
-	if (/^\/shorts\/?$/.test(url.pathname)) reelId = videos(`${PUBLIC} AND videos.is_short = 1`)[0]?.id;
+	if (/^\/shorts\/?$/.test(url.pathname)) reelId = videos(`${PUBLIC} AND videos.is_short = 1`).find((row) => row.is_short)?.id;
+	if (!settings().shorts && /^\/shorts(\/|$)/.test(url.pathname)) {
+		const id = url.pathname.split("/")[2];
+		return Response.redirect(id ? `${url.origin}/watch?v=${encodeURIComponent(id)}` : `${url.origin}/`, 302);
+	}
 	if (reelId) {
 		const row = watchable(reelId, user);
 		if (row) {

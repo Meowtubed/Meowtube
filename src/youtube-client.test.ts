@@ -447,3 +447,12 @@ test("the live subscriber card counts subscribers by day and echoes its config",
 	expect(card.cumulativeSubscribersCardData.lifetimeTotal).toBe("3");
 	expect(card.cumulativeSubscribersCardData.tableData.metricColumns[0].counts.values).toEqual([1, 1, 1, 1, 1, 2, 3]);
 });
+
+test("the source link takes only web addresses and falls back to the project's", async () => {
+	const { DEFAULT_SOURCE_URL, setSourceUrl, sourceUrl } = await import("./settings");
+	expect(setSourceUrl("javascript:alert(1)")).toBe(false);
+	expect(setSourceUrl("https://example.com/fork")).toBe(true);
+	expect(sourceUrl()).toBe("https://example.com/fork");
+	expect(setSourceUrl("")).toBe(true);
+	expect(sourceUrl()).toBe(DEFAULT_SOURCE_URL);
+});

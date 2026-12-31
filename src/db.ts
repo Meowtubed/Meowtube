@@ -178,6 +178,10 @@ for (const column of [
 // People a channel's owner hid: only they still see their comments there.
 db.exec("CREATE TABLE IF NOT EXISTS hidden_users (channel_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY (channel_user_id, user_id))");
 
+db.exec("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+db.exec("CREATE TABLE IF NOT EXISTS invites (code TEXT PRIMARY KEY, uses INTEGER NOT NULL, created_at TEXT NOT NULL)");
+try { db.exec("ALTER TABLE users ADD COLUMN is_moderator INTEGER NOT NULL DEFAULT 0"); } catch {}
+
 // What an admin removed, so its address can still say why nothing is there.
 db.exec("CREATE TABLE IF NOT EXISTS removed_videos (id TEXT PRIMARY KEY)");
 db.exec("CREATE TABLE IF NOT EXISTS posts (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, body TEXT NOT NULL, created_at TEXT NOT NULL)");

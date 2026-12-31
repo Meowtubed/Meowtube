@@ -6,6 +6,8 @@ import { insightsBrowse, insightsResolve } from "./insights";
 import { open, rename, unlink, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { db, mediaDirectory } from "./db";
+import { take } from "./limits";
+import { blockedName, hasBlockedWord, settings } from "./settings";
 import { contentFilter, isShort } from "./shorts";
 import { contentId, countryCodes, appeal, blockedFor, blockedIn, claimsOn, removalOf, strikesOf, strikeCard, studioStrikes, uploadBlock, type Strike } from "./strikes";
 import { commentCount, hiddenUsers, likeCount, playlist, playlistsOf, playlistVideoIds, setInPlaylist, unhideUser, wallet } from "./social";
@@ -16,7 +18,8 @@ import { cachedStudioBundle, cachedStudioStyles, channelPageSettings, imageUrl, 
 
 const SESSION_COOKIE = "meow_session";
 const SESSION_AGE_SECONDS = 60 * 60 * 24 * 30;
-const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const maxUploadBytes = () => settings().videoMb * 1024 * 1024;
+const tooLarge = () => `Videos must be ${settings().videoMb} MB or smaller.`;
 const LANGUAGES = "en ar bn zh-Hans zh-Hant nl fil fr de el he hi id it ja ko ms fa pl pt ro ru es sw sv ta th tr uk ur vi zxx".split(" ");
 const videoTypes: Record<string, string> = {
 	"video/mp4": ".mp4",
@@ -132,6 +135,7 @@ async function aboutYou(request: Request): Promise<Response> {
 
 // MeowCoins are a score that looks like money, so the page says what they are not.
 async function coinsPage(request: Request): Promise<Response> {
+	if (!settings().coins) return new Response("Not found", { status: 404 });
 	const user = await currentUser(request);
 	if (!user) return Response.redirect(`${new URL(request.url).origin}/login`, 302);
 	return html(`<main class="auth card"><a class="brand" href="/">▶ MeowTube</a><h1>MeowCoins</h1>
@@ -175,12 +179,22 @@ async function hiddenUsersPage(request: Request): Promise<Response> {
 	return html(`<main class="auth card"><a class="brand" href="/">▶ MeowTube</a><h1>Hidden users</h1><p class="muted">Their comments don't show on your videos, except to themselves.</p>${rows.join("<br>") || "<p>Nobody is hidden.</p>"}</main>`, "Hidden users");
 }
 
+export function maintenancePage(message: string): Response {
+	const escaped = message.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+	const page = html(`<main class="auth card"><span class="brand">▶ MeowTube</span><h1>Down for maintenance</h1><p>${escaped || "We'll be back soon."}</p><p class="muted"><a href="/login">Staff sign in</a></p></main>`, "Maintenance");
+	// The header tells the offline screen this answer is meant to be seen.
+	return new Response(page.body, { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "600", "x-maintenance": "1" } });
+}
+
 function authPage(kind: "join" | "login"): Response {
 	const joining = kind === "join";
+	const signup = settings().signup;
+	if (joining && signup === "closed") return html(`<main class="auth card"><a class="brand" href="/">▶ MeowTube</a><h1>Sign-ups are closed</h1><p class="muted">This server isn't taking new accounts.</p><p><a href="/login">Log in</a></p></main>`, "Sign-ups are closed");
 	return html(`<main class="auth card"><a class="brand" href="/">▶ MeowTube</a><h1>${joining ? "Create your account" : "Log in"}</h1>
 <p class="muted">Your MeowTube account is stored on this server.</p><form id="auth-form">
 <label class="field">Username<input name="username" autocomplete="username" minlength="3" maxlength="24" pattern="[A-Za-z0-9_]+" required></label>
 <label class="field">Password<input name="password" type="password" autocomplete="${joining ? "new-password" : "current-password"}" minlength="10" maxlength="200" required></label>
+${joining && signup === "invite" ? '<label class="field">Invite code<input name="invite" autocomplete="off" maxlength="64" required></label>' : ""}
 <p id="message" class="error" role="status"></p><button>${joining ? "Create account" : "Log in"}</button></form>
 <p>${joining ? 'Already joined? <a href="/login">Log in</a>' : 'New here? <a href="/join">Create an account</a>'}</p></main>
 <script>
@@ -194,7 +208,7 @@ function localStudioPage(): Response {
 	return html(`<header class="top"><a class="brand" href="/">▶ MeowTube</a><a href="/studio">Studio</a><a href="/videos">Videos</a><span style="flex:1"></span><span id="who" class="muted"></span><button id="logout" hidden>Log out</button></header>
 <main class="wrap"><section id="welcome" class="card"><h1>MeowTube Studio</h1><p class="muted">Create an account to upload videos and build your channel.</p><div class="row"><a href="/join"><button>Create account</button></a><a href="/login">Log in</a></div></section>
 <section id="studio" hidden><div class="row"><div><h1>Your video studio</h1><p class="muted">Upload a video to publish it on MeowTube.</p></div></div>
-<div class="upload"><form id="upload-form" class="card"><h2>Upload video</h2><label class="field">Title<input name="title" maxlength="120" required></label><label class="field">Description<textarea name="description" maxlength="5000"></textarea></label><label class="field">Video file<input name="file" type="file" accept="video/mp4,video/webm,video/quicktime,video/x-m4v" required></label><p class="muted">MP4, WebM, MOV, or M4V · up to 500 MB</p><p id="upload-message" class="error" role="status"></p><button id="upload-button">Upload</button></form><aside class="card"><h2>About this server</h2><p class="muted">Accounts and video details live in the local MeowTube database. Uploaded video files stay in the local media folder.</p></aside></div></section>
+<div class="upload"><form id="upload-form" class="card"><h2>Upload video</h2><label class="field">Title<input name="title" maxlength="120" required></label><label class="field">Description<textarea name="description" maxlength="5000"></textarea></label><label class="field">Video file<input name="file" type="file" accept="video/mp4,video/webm,video/quicktime,video/x-m4v" required></label><p class="muted">MP4, WebM, MOV, or M4V · up to ${settings().videoMb} MB</p><p id="upload-message" class="error" role="status"></p><button id="upload-button">Upload</button></form><aside class="card"><h2>About this server</h2><p class="muted">Accounts and video details live in the local MeowTube database. Uploaded video files stay in the local media folder.</p></aside></div></section>
 <section><h2>Videos on MeowTube</h2><div id="videos" class="grid"></div><p id="empty" class="muted"></p></section></main>
 <script>
 const escPath=value=>encodeURIComponent(value);const who=document.querySelector("#who"),welcome=document.querySelector("#welcome"),studio=document.querySelector("#studio"),logout=document.querySelector("#logout"),empty=document.querySelector("#empty"),videos=document.querySelector("#videos");
@@ -329,13 +343,16 @@ async function updateChannel(user: UserRow, body: Record<string, any>): Promise<
 	const set = (column: "display_name" | "handle" | "description" | "links" | "business_email", value: string) => db.query(`UPDATE users SET ${column} = ? WHERE id = ?`).run(value, user.id);
 	if (body.titleUpdate) {
 		const name = String(body.titleUpdate.brandTitle?.original ?? "").trim();
-		if (name && name.length <= 100) set("display_name", name); else fail("title");
+		if (name && name.length <= 100 && !blockedName(name)) set("display_name", name); else fail("title");
 	}
 	if (body.handleUpdate) {
 		const handle = String(body.handleUpdate.handle ?? "").replace(/^@/, "");
 		if (/^[\w.-]{3,30}$/.test(handle) && !handleTaken(handle, user.id)) set("handle", handle); else fail("handle");
 	}
-	if (body.descriptionUpdate) set("description", String(body.descriptionUpdate.description?.original ?? "").slice(0, 1000));
+	if (body.descriptionUpdate) {
+		const description = String(body.descriptionUpdate.description?.original ?? "").slice(0, 1000);
+		if (hasBlockedWord(description)) fail("description"); else set("description", description);
+	}
 	if (body.pronounsUpdate) {
 		const { pronounsOptions, visibility } = body.pronounsUpdate.pronouns ?? {};
 		const words = Array.isArray(pronounsOptions) ? pronounsOptions.filter((word: string) => PRONOUNS.includes(word)).slice(0, 4) : [];
@@ -356,7 +373,7 @@ async function updateChannel(user: UserRow, body: Record<string, any>): Promise<
 }
 
 export function handleTaken(handle: string, userId: string): boolean {
-	return !!db.query("SELECT 1 FROM users WHERE id != ? AND (lower(handle) = lower(?) OR (handle IS NULL AND lower(username) = lower(?)))").get(userId, handle, handle);
+	return blockedName(handle) || !!db.query("SELECT 1 FROM users WHERE id != ? AND (lower(handle) = lower(?) OR (handle IS NULL AND lower(username) = lower(?)))").get(userId, handle, handle);
 }
 
 // Duration, shape and a poster frame, all from ffmpeg. A failure leaves the video without them rather than failing the upload.
@@ -380,12 +397,30 @@ async function probeMedia(videoPath: string, thumbnailPath: string | null): Prom
 	return { durationMs, short, hasThumbnail };
 }
 
+// Why a video of this length isn't accepted, if it isn't. A length that can't be read doesn't get past a limit.
+function lengthRefusal(durationMs: number): string | undefined {
+	const minutes = settings().videoMinutes;
+	if (minutes && !(durationMs > 0 && durationMs <= minutes * 60_000)) return `Videos must be ${minutes} ${minutes === 1 ? "minute" : "minutes"} or shorter.`;
+}
+
+async function removeRefused(id: string, fileName: string) {
+	db.query("DELETE FROM videos WHERE id = ?").run(id);
+	for (const name of [fileName, `${id}.jpg`, `${id}-vertical.jpg`]) await unlink(join(mediaDirectory, name)).catch(() => {});
+}
+
 // Runs once a video has both its row and its whole file; Studio can register it before the upload ends.
-async function finishVideo(sessionId: string): Promise<void> {
+// Returns why the video was refused, if it was.
+async function finishVideo(sessionId: string): Promise<string | undefined> {
 	const session = db.query("SELECT studio_upload_sessions.file_name AS part, received_size, videos.id, videos.file_name, has_thumbnail FROM studio_upload_sessions JOIN videos ON videos.id = video_id WHERE studio_upload_sessions.id = ? AND finished = 1").get(sessionId) as { part: string; received_size: number; id: string; file_name: string; has_thumbnail: number } | null;
 	if (!session) return;
 	await rename(join(mediaDirectory, session.part), join(mediaDirectory, session.file_name));
 	const media = await probeMedia(join(mediaDirectory, session.file_name), session.has_thumbnail ? null : join(mediaDirectory, `${session.id}.jpg`));
+	const refused = lengthRefusal(media.durationMs);
+	if (refused) {
+		await removeRefused(session.id, session.file_name);
+		db.query("DELETE FROM studio_upload_sessions WHERE id = ?").run(sessionId);
+		return refused;
+	}
 	db.query("UPDATE videos SET file_size = ?, duration_ms = ?, is_short = ?, has_thumbnail = CASE WHEN ? THEN 1 ELSE has_thumbnail END WHERE id = ?").run(session.received_size, media.durationMs, media.short ? 1 : 0, media.hasThumbnail ? 1 : 0, session.id);
 	db.query("DELETE FROM studio_upload_sessions WHERE id = ?").run(sessionId);
 }
@@ -402,7 +437,8 @@ function videoId(): string {
 	return Buffer.from(crypto.getRandomValues(new Uint8Array(9))).toString("base64url").slice(0, 11);
 }
 
-async function appendRequestBody(path: string, body: ReadableStream<Uint8Array>): Promise<number> {
+// Stops writing once past `room`, so an oversized chunk can't fill the disk.
+async function appendRequestBody(path: string, body: ReadableStream<Uint8Array>, room: number): Promise<number> {
 	const handle = await open(path, "a");
 	const reader = body.getReader();
 	let appended = 0;
@@ -410,8 +446,9 @@ async function appendRequestBody(path: string, body: ReadableStream<Uint8Array>)
 		while (true) {
 			const { done, value } = await reader.read();
 			if (done) break;
-			await handle.write(value);
 			appended += value.byteLength;
+			if (appended > room) break;
+			await handle.write(value);
 		}
 	} finally {
 		reader.releaseLock();
@@ -433,7 +470,7 @@ async function studioUpload(request: Request, origin: string, user: UserRow): Pr
 		let metadata: Record<string, unknown> = {};
 		try { metadata = await request.json(); } catch {}
 		const expected = Number(request.headers.get("x-goog-upload-header-content-length") ?? (metadata.fileSize as number) ?? 0);
-		if (expected > MAX_UPLOAD_BYTES) return json({ error: "Videos must be 500 MB or smaller." }, 413);
+		if (url.pathname === "/upload/studio" && expected > maxUploadBytes()) return json({ error: tooLarge() }, 413);
 		await writeFile(join(mediaDirectory, fileName), new Uint8Array());
 		db.query(`INSERT INTO studio_upload_sessions (id, user_id, file_name, content_type, expected_size, received_size, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)`)
 			.run(id, user.id, fileName, contentType, expected, Date.now());
@@ -462,16 +499,17 @@ async function studioUpload(request: Request, origin: string, user: UserRow): Pr
 	if (!command.startsWith("upload")) return json({ error: "Unsupported upload command." }, 400);
 	const offset = Number(request.headers.get("x-goog-upload-offset") ?? 0);
 	if (offset !== Number(session.received_size)) return new Response("Upload offset mismatch", { status: 409, headers: headers("active", session.received_size) });
-	const chunk = request.body ? await appendRequestBody(path, request.body) : 0;
+	const chunk = request.body ? await appendRequestBody(path, request.body, maxUploadBytes() - Number(session.received_size)) : 0;
 	const received = Number(session.received_size) + chunk;
-	if (received > MAX_UPLOAD_BYTES || (Number(session.expected_size) > 0 && received > Number(session.expected_size))) {
+	if (received > maxUploadBytes() || (Number(session.expected_size) > 0 && received > Number(session.expected_size))) {
 		await unlink(path).catch(() => {});
 		db.query("DELETE FROM studio_upload_sessions WHERE id = ?").run(session.id);
 		return json({ error: "Upload exceeded its allowed size." }, 413);
 	}
 	const finalize = command.includes("finalize");
 	db.query("UPDATE studio_upload_sessions SET received_size = ?, finished = ? WHERE id = ?").run(received, finalize ? 1 : 0, session.id);
-	if (finalize) await finishVideo(session.id);
+	const refused = finalize ? await finishVideo(session.id) : undefined;
+	if (refused) return json({ error: refused }, 413);
 	return new Response(JSON.stringify({ scottyResourceId: { id: session.id }, ...(finalize ? { encryptedBlobId: session.id } : {}) }), { headers: { ...headers(finalize ? "final" : "active", received), "content-type": "application/json; charset=utf-8" } });
 }
 
@@ -491,6 +529,7 @@ async function studioApi(request: Request, origin: string, user: UserRow): Promi
 		const initial = body.initialMetadata ?? {};
 		const title = String(initial.title?.newTitle ?? "Untitled upload").slice(0, 120);
 		const description = String(initial.description?.newDescription ?? "").slice(0, 5000);
+		if (hasBlockedWord(title, description)) return json({ error: "That title or description has a blocked word." }, 400);
 		const id = videoId();
 		const extension = session.content_type === "video/webm" ? ".webm" : session.content_type === "video/quicktime" ? ".mov" : session.content_type === "video/x-m4v" ? ".m4v" : ".mp4";
 		const storedName = `${id}${extension}`;
@@ -498,7 +537,8 @@ async function studioApi(request: Request, origin: string, user: UserRow): Promi
 		db.query("INSERT INTO videos (id, user_id, title, description, file_name, content_type, file_size, created_at, privacy, draft) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)")
 			.run(id, user.id, title, description, storedName, session.content_type, new Date().toISOString(), PRIVACY_VALUES.has(privacy) ? privacy : "VIDEO_PRIVACY_PRIVATE", initial.draftState?.isDraft === false ? 0 : 1);
 		db.query("UPDATE studio_upload_sessions SET video_id = ? WHERE id = ?").run(id, session.id);
-		await finishVideo(session.id);
+		const tooLong = await finishVideo(session.id);
+		if (tooLong) return json({ error: tooLong }, 413);
 		return json({ ...creatorContext(), videoId: id, registeredVideoId: id });
 	}
 	if (path === "/youtubei/v1/creator/get_creator_channels" || path === "/youtubei/v1/creator/list_creator_channels") {
@@ -591,8 +631,10 @@ async function studioApi(request: Request, origin: string, user: UserRow): Promi
 		const id = String(body.encryptedVideoId ?? body.videoId ?? "");
 		const existing = db.query("SELECT videos.*, users.username FROM videos JOIN users ON users.id = videos.user_id WHERE videos.id = ? AND videos.user_id = ?").get(id, user.id) as VideoRow | null;
 		if (!existing) return json({ overallResult: { resultCode: "UNKNOWN_FAILURE" } });
-		const title = body.title?.newTitle;
-		const description = body.description?.newDescription;
+		let title = body.title?.newTitle;
+		let description = body.description?.newDescription;
+		const blockedText = hasBlockedWord(title, description);
+		if (blockedText) title = description = undefined;
 		let newPrivacy = body.privacyState?.newPrivacy ? `VIDEO_PRIVACY_${String(body.privacyState.newPrivacy).toUpperCase()}` : null;
 		let publishes = String(body.draftState?.operation ?? "").includes("REMOVE_DRAFT_STATE");
 		// A removed video stays private. Other edits in the same save still apply.
@@ -612,7 +654,7 @@ async function studioApi(request: Request, origin: string, user: UserRow): Promi
 			if (!stillFailed) db.query("UPDATE videos SET has_thumbnail = 1 WHERE id = ?").run(id);
 		}
 		const updated = db.query("SELECT videos.*, users.username FROM videos JOIN users ON users.id = videos.user_id WHERE videos.id = ?").get(id) as VideoRow;
-		return json({ ...creatorContext(), ...(stillFailed ? { videoStill: { success: false } } : {}), ...(refused ? { privacyState: { success: false } } : {}), overallResult: { resultCode: stillFailed || refused ? "SOME_ERRORS" : "UPDATE_SUCCESS" }, creatorEntities: { wrappedVideoData: { video: creatorVideo(updated, channelId, origin) } } });
+		return json({ ...creatorContext(), ...(stillFailed ? { videoStill: { success: false } } : {}), ...(refused ? { privacyState: { success: false } } : {}), ...(blockedText ? { title: { success: false }, description: { success: false } } : {}), overallResult: { resultCode: stillFailed || refused || blockedText ? "SOME_ERRORS" : "UPDATE_SUCCESS" }, creatorEntities: { wrappedVideoData: { video: creatorVideo(updated, channelId, origin) } } });
 	}
 	if (path === "/youtubei/v1/channel_edit/get_channel_page_settings") return json({ ...creatorContext(), channelPageSettingsData: channelPageSettings(user) });
 	if (path === "/youtubei/v1/channel_edit/update_channel_page_settings") return json(await updateChannel(user, body));
@@ -645,7 +687,9 @@ async function upload(request: Request, user: UserRow): Promise<Response> {
 	if (!title || title.length > 120 || description.length > 5000) return json({ error: "Add a title under 120 characters and a description under 5,000 characters." }, 400);
 	if (!extension) return json({ error: "Choose an MP4, WebM, MOV, or M4V video." }, 415);
 	const length = Number(request.headers.get("content-length") ?? 0);
-	if (length > MAX_UPLOAD_BYTES) return json({ error: "Videos must be 500 MB or smaller." }, 413);
+	if (hasBlockedWord(title, description)) return json({ error: "That title or description has a blocked word." }, 400);
+	const maxBytes = maxUploadBytes();
+	if (length > maxBytes) return json({ error: tooLarge() }, 413);
 	if (!request.body) return json({ error: "The upload did not include a file." }, 400);
 
 	const id = crypto.randomUUID();
@@ -659,11 +703,11 @@ async function upload(request: Request, user: UserRow): Promise<Response> {
 			const { done, value } = await reader.read();
 			if (done) break;
 			size += value.byteLength;
-			if (size > MAX_UPLOAD_BYTES) {
+			if (size > maxBytes) {
 				await reader.cancel();
 				sink.end();
 				await unlink(path).catch(() => {});
-				return json({ error: "Videos must be 500 MB or smaller." }, 413);
+				return json({ error: tooLarge() }, 413);
 			}
 			sink.write(value);
 		}
@@ -678,6 +722,11 @@ async function upload(request: Request, user: UserRow): Promise<Response> {
 		return json({ error: "MeowTube could not save this video." }, 500);
 	}
 	const media = await probeMedia(join(mediaDirectory, fileName), join(mediaDirectory, `${id}.jpg`));
+	const refused = lengthRefusal(media.durationMs);
+	if (refused) {
+		await removeRefused(id, fileName);
+		return json({ error: refused }, 413);
+	}
 	db.query("UPDATE videos SET duration_ms = ?, is_short = ?, has_thumbnail = ? WHERE id = ?").run(media.durationMs, media.short ? 1 : 0, media.hasThumbnail ? 1 : 0, id);
 	return json({ video: cleanVideo(videoById(id)!) }, 201);
 }
@@ -722,17 +771,24 @@ export async function localRoute(request: Request, origin: string): Promise<Resp
 		return json({ user: await currentUser(request) });
 	}
 	if (request.method === "POST" && url.pathname === "/api/accounts") {
-		let input: { username?: string; password?: string };
+		const { signup } = settings();
+		if (signup === "closed") return json({ error: "This server isn't taking new accounts." }, 403);
+		let input: { username?: string; password?: string; invite?: string };
 		try { input = await request.json(); } catch { return json({ error: "Send a valid JSON account request." }, 400); }
 		const username = input.username?.trim();
 		const password = input.password;
 		if (!username || !/^[a-zA-Z0-9_]{3,24}$/.test(username)) return json({ error: "Username must be 3–24 letters, numbers, or underscores." }, 400);
 		if (typeof password !== "string" || password.length < 10 || password.length > 200) return json({ error: "Password must be 10–200 characters." }, 400);
+		if (blockedName(username)) return json({ error: "That username isn't allowed." }, 400);
 		const user = { id: crypto.randomUUID(), username };
+		// Spent before the account is made, so one code can't be used twice at once; given back if that fails.
+		const invite = signup === "invite" ? String(input.invite ?? "").trim() : "";
+		if (signup === "invite" && !db.query("UPDATE invites SET uses = uses - 1 WHERE code = ? AND uses > 0 RETURNING code").get(invite)) return json({ error: "That invite code doesn't work." }, 403);
 		try {
 			db.query("INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)")
 				.run(user.id, user.username, await Bun.password.hash(password), new Date().toISOString());
 		} catch (error) {
+			if (invite) db.query("UPDATE invites SET uses = uses + 1 WHERE code = ?").run(invite);
 			if (String(error).toLowerCase().includes("unique")) return json({ error: "That username is already taken." }, 409);
 			throw error;
 		}
@@ -743,6 +799,8 @@ export async function localRoute(request: Request, origin: string): Promise<Resp
 		try { input = await request.json(); } catch { return json({ error: "Send a valid JSON login request." }, 400); }
 		const username = input.username?.trim();
 		if (!username || typeof input.password !== "string") return json({ error: "Enter your username and password." }, 400);
+		// Per name too, against guessing from many addresses.
+		if (!take(`sign-in-name ${username.toLowerCase()}`, 30, 15)) return json({ error: "Too many tries. Wait a few minutes and try again." }, 429);
 		const row = db.query("SELECT id, username, password_hash, banned FROM users WHERE lower(username) = lower(?)").get(username) as (UserRow & { password_hash: string; banned: number }) | null;
 		if (!row || !await Bun.password.verify(input.password, row.password_hash)) return json({ error: "Username or password is incorrect." }, 401);
 		if (row.banned) return json({ error: "This account has been suspended." }, 403);

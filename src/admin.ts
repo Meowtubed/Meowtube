@@ -3,6 +3,8 @@ import { studioOrigin } from "./origins";
 import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { db, mediaDirectory } from "./db";
+import { backUp, backupDirectory, listBackups } from "./backups";
+import { DEFAULT_SOURCE_URL, save, setSourceUrl, settings, sourceUrl, type Settings } from "./settings";
 import { currentUser, handleTaken } from "./local-app";
 import { removePost } from "./posts";
 import { closeReports, removeComment, subscriberCount } from "./social";
@@ -11,6 +13,13 @@ import { imageUrl, localChannelId } from "./studio-client";
 import { BADGES, channel } from "./youtube-client";
 
 export const isAdmin = (userId: string) => Boolean(db.query("SELECT 1 FROM users WHERE id = ? AND is_admin = 1 AND banned = 0").get(userId));
+// Admins and moderators.
+export const isStaff = (userId: string) => Boolean(db.query("SELECT 1 FROM users WHERE id = ? AND (is_admin = 1 OR is_moderator = 1) AND banned = 0").get(userId));
+const isModerator = (userId: string) => Boolean(db.query("SELECT 1 FROM users WHERE id = ? AND is_moderator = 1 AND is_admin = 0").get(userId));
+
+// Moderators handle reports and what is reported. Everything else is for admins.
+const MODERATOR_PAGES: string[] = ["reports", "videos", "posts", "comments"];
+const MODERATOR_ACTIONS = ["dismiss", "remove-video", "remove-post", "remove-comment", "ban"];
 
 // The instance's logo, here and on the main site. Replace the file and restart to rebrand.
 export const LOGO = await Bun.file(join(import.meta.dir, "logo.svg")).text();
@@ -69,13 +78,16 @@ async function accountAction(action: string, userId: string, by: string) {
 	const target = `@${user.username}`;
 	if (action === "signout" && db.query("DELETE FROM sessions WHERE user_id = ?").run(userId).changes) audit(by, "Signed out everywhere", target);
 	if (action === "promote" && !user.is_admin && !user.banned) {
-		db.query("UPDATE users SET is_admin = 1 WHERE id = ?").run(userId);
+		db.query("UPDATE users SET is_admin = 1, is_moderator = 0 WHERE id = ?").run(userId);
 		audit(by, "Made admin", target);
 	}
 	// Nobody removes their own role, so the panel always keeps an admin.
 	if (action === "demote" && user.is_admin && user.username !== by) {
 		db.query("UPDATE users SET is_admin = 0 WHERE id = ?").run(userId);
 		audit(by, "Removed admin", target);
+	}
+	if ((action === "moderator" || action === "unmoderator") && !user.is_admin && !(action === "moderator" && user.banned) && db.query("UPDATE users SET is_moderator = ?1 WHERE id = ?2 AND is_moderator != ?1").run(action === "moderator" ? 1 : 0, userId).changes) {
+		audit(by, action === "moderator" ? "Made moderator" : "Removed moderator", target);
 	}
 	if ((action === "partner" || action === "unpartner") && db.query("UPDATE users SET partner = ?1 WHERE id = ?2 AND partner != ?1").run(action === "partner" ? 1 : 0, userId).changes) {
 		audit(by, action === "partner" ? "Made Partner" : "Removed Partner", target);
@@ -135,7 +147,7 @@ export async function moderate(action: string, id: string, by: string) {
 	await accountAction(action, id, by);
 }
 
-type Page = "overview" | "reports" | "appeals" | "videos" | "posts" | "comments" | "accounts" | "audit";
+type Page = "overview" | "reports" | "appeals" | "videos" | "posts" | "comments" | "accounts" | "audit" | "settings";
 const PAGES: Record<Page, { icon: string; title: string }> = {
 	overview: { icon: "dashboard", title: "Overview" },
 	reports: { icon: "flag", title: "Reports" },
@@ -144,18 +156,19 @@ const PAGES: Record<Page, { icon: string; title: string }> = {
 	comments: { icon: "comment", title: "Comments" },
 	accounts: { icon: "group", title: "Accounts" },
 	audit: { icon: "history", title: "Audit log" },
+	settings: { icon: "settings", title: "Settings" },
 	appeals: { icon: "gavel", title: "Appeals" },
 };
-const GROUPS: [string, Page[]][] = [["", ["overview"]], ["Moderation", ["reports", "appeals", "videos", "posts", "comments"]], ["People", ["accounts"]], ["System", ["audit"]]];
+const GROUPS: [string, Page[]][] = [["", ["overview"]], ["Moderation", ["reports", "appeals", "videos", "posts", "comments"]], ["People", ["accounts"]], ["System", ["audit", "settings"]]];
 const TABS = ["open", "actioned", "dismissed"];
-const DONE: Record<string, string> = { dismiss: "Report dismissed", "remove-video": "Video removed", "remove-comment": "Comment removed", "remove-post": "Post removed", ban: "Account suspended", unban: "Account restored", saved: "Profile saved", struck: "Issued", terminated: "Third strike: the account is now suspended", "retract-strike": "Retracted", "bad-reason": "Not issued: give a reason", "bad-video": "Not issued: a claim needs a video", "reject-appeal": "Appeal rejected", signout: "Signed out everywhere", promote: "Now an admin", demote: "No longer an admin", partner: "Now a YouTube Partner", unpartner: "No longer a Partner", "remove-avatar": "Picture removed", "remove-banner": "Banner removed", "bad-name": "Not saved: the name must be 1 to 100 characters", "bad-handle": "Not saved: that handle is taken, or is not 3 to 30 letters, numbers, dots, dashes or underscores" };
+const DONE: Record<string, string> = { dismiss: "Report dismissed", "remove-video": "Video removed", "remove-comment": "Comment removed", "remove-post": "Post removed", ban: "Account suspended", unban: "Account restored", saved: "Profile saved", struck: "Issued", terminated: "Third strike: the account is now suspended", "retract-strike": "Retracted", "bad-reason": "Not issued: give a reason", settings: "Settings saved", "bad-source": "Not saved: the source link must be a web address starting with http:// or https://", "bad-video": "Not issued: a claim needs a video", invite: "Invite code made", "invite-delete": "Invite code deleted", "backup-now": "Backup made", "bad-backup": "The backup failed. The server log says why", "bad-settings": "Not saved: check the values", "bad-uploads": "Not saved: the size is 1 to 51200 MB and the length 0 to 1440 minutes", "bad-backups": "Not saved: every 0 to 720 hours, keeping 1 to 100", moderator: "Now a moderator", unmoderator: "No longer a moderator", "reject-appeal": "Appeal rejected", signout: "Signed out everywhere", promote: "Now an admin", demote: "No longer an admin", partner: "Now a YouTube Partner", unpartner: "No longer a Partner", "remove-avatar": "Picture removed", "remove-banner": "Banner removed", "bad-name": "Not saved: the name must be 1 to 100 characters", "bad-handle": "Not saved: that handle is taken, or is not 3 to 30 letters, numbers, dots, dashes or underscores" };
 
 const icon = (name: string) => `<span class="icon" aria-hidden="true">${name}</span>`;
 const when = (iso: string) => escape(new Date(iso).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" }));
 const watch = (videoId: string, label: string) => `<a href="/watch?v=${encodeURIComponent(videoId)}">${escape(label)}</a>`;
 const onPage = (kind: string, id: string, label: string) => kind === "post" ? `<a href="/post/${encodeURIComponent(id)}">${escape(label || "Picture post")}</a>` : watch(id, label);
 const pill = (label: string, kind: string) => `<span class="pill ${kind}">${label}</span>`;
-const standing = (u: { is_admin: number; banned: number }) => u.is_admin ? pill("admin", "staff") : u.banned ? pill("suspended", "bad") : "";
+const standing = (u: { is_admin: number; banned: number; is_moderator?: number }) => u.is_admin ? pill("admin", "staff") : u.banned ? pill("suspended", "bad") : u.is_moderator ? pill("moderator", "staff") : "";
 
 function person(userId: string, flags = "") {
 	const c = channel(userId);
@@ -201,7 +214,110 @@ function chart(title: string, source: "users" | "videos" | "comments") {
 
 const list = (title: string, rows: string[], empty: string) => `<div class="box"><h2>${title}</h2>${rows.length ? rows.map((r) => `<div class="item">${r}</div>`).join("") : `<p class="dim small">${empty}</p>`}</div>`;
 
+const WRONG: Record<string, string> = { source: "bad-source", signup: "bad-settings", uploads: "bad-uploads", backups: "bad-backups" };
+
+// A whole number in range, or nothing.
+const whole = (value: unknown, min: number, max: number) => /^\d{1,9}$/.test(String(value)) && Number(value) >= min && Number(value) <= max ? Number(value) : undefined;
+
+// Each box on the Settings page saves only its own settings.
+export async function saveSettings(data: FormData, by: string): Promise<string> {
+	const section = String(data.get("section"));
+	const field = (name: string) => String(data.get(name) ?? "").replaceAll("\r\n", "\n").trim();
+	const bad = WRONG[section] ?? "bad-settings";
+	const done = (what: string) => { audit(by, "Changed settings", what); return "settings"; };
+	if (section === "source") {
+		if (!setSourceUrl(field("source"))) return bad;
+		return done(`Source link: ${sourceUrl()}`);
+	}
+	if (section === "signup") {
+		const signup = field("signup");
+		if (!["open", "invite", "closed"].includes(signup)) return bad;
+		save({ signup });
+		return done(`Sign-ups: ${signup}`);
+	}
+	if (section === "uploads") {
+		const videoMb = whole(field("videoMb"), 1, 51200), videoMinutes = whole(field("videoMinutes"), 0, 1440);
+		if (videoMb === undefined || videoMinutes === undefined) return bad;
+		save({ videoMb, videoMinutes });
+		return done(`Uploads: ${videoMb} MB, ${videoMinutes || "any number of"} minutes`);
+	}
+	if (section === "features") {
+		const on = Object.fromEntries(FEATURES.map(([key]) => [key, data.has(key)])) as Pick<Settings, "shorts" | "posts" | "comments" | "coins">;
+		save(on);
+		return done(`Features: ${FEATURES.map(([key, label]) => `${label} ${on[key] ? "on" : "off"}`).join(", ")}`);
+	}
+	if (section === "maintenance") {
+		const maintenance = data.has("maintenance");
+		save({ maintenance, maintenanceMessage: field("maintenanceMessage").slice(0, 500) });
+		return done(`Maintenance mode ${maintenance ? "on" : "off"}`);
+	}
+	if (section === "blocked") {
+		save({ blockedWords: field("blockedWords").slice(0, 10_000), blockedNames: field("blockedNames").slice(0, 10_000) });
+		return done("Blocked words and names");
+	}
+	if (section === "backups") {
+		const backupHours = whole(field("backupHours"), 0, 720), backupKeep = whole(field("backupKeep"), 1, 100);
+		if (backupHours === undefined || backupKeep === undefined) return bad;
+		save({ backupHours, backupKeep });
+		return done(backupHours ? `Backups every ${backupHours} hours, keeping ${backupKeep}` : "Scheduled backups off");
+	}
+	return bad;
+}
+
+async function settingsAction(action: string, data: FormData, by: string): Promise<string | undefined> {
+	if (action === "settings") return saveSettings(data, by);
+	if (action === "invite") {
+		const uses = whole(data.get("uses"), 1, 1000);
+		if (uses === undefined) return "bad-settings";
+		db.query("INSERT INTO invites (code, uses, created_at) VALUES (?, ?, ?)").run(Buffer.from(crypto.getRandomValues(new Uint8Array(9))).toString("base64url"), uses, new Date().toISOString());
+		audit(by, "Made an invite code", `${uses} uses`);
+		return "invite";
+	}
+	if (action === "invite-delete") {
+		if (db.query("DELETE FROM invites WHERE code = ?").run(String(data.get("id"))).changes) audit(by, "Deleted an invite code", "");
+		return "invite-delete";
+	}
+	if (action === "backup-now") {
+		try {
+			audit(by, "Made a backup", await backUp());
+			return "backup-now";
+		} catch (error) {
+			console.error("Backup failed", error);
+			return "bad-backup";
+		}
+	}
+}
+
+const FEATURES = [["shorts", "Shorts"], ["posts", "Posts"], ["comments", "Comments"], ["coins", "MeowCoins"]] as const;
+
+function settingsPage(): string {
+	const s = settings();
+	const box = (section: string, title: string, note: string, body: string) => `<form class="box" method="post" action="/admin?page=settings"><h2>${title}</h2><input type="hidden" name="action" value="settings"><input type="hidden" name="section" value="${section}">${note ? `<p class="dim small">${note}</p>` : ""}${body}<button class="btn primary">Save</button></form>`;
+	const field = (label: string, control: string) => `<label class="field"><span>${label}</span>${control}</label>`;
+	const numberInput = (name: string, value: number, min: number, max: number) => `<input name="${name}" type="number" value="${value}" min="${min}" max="${max}" required>`;
+	const check = (name: string, label: string, on: boolean) => `<label class="check"><input type="checkbox" name="${name}" value="1"${on ? " checked" : ""}> ${label}</label>`;
+	const area = (name: string, value: string, max: number) => `<textarea name="${name}" rows="4" maxlength="${max}">${escape(value)}</textarea>`;
+	const invites = db.query("SELECT code, uses, created_at FROM invites ORDER BY created_at DESC").all() as { code: string; uses: number; created_at: string }[];
+	const backups = listBackups();
+	return `<div class="grid">
+${box("signup", "Sign-ups", "Who can make an account.", field("Sign-up mode", `<select name="signup">${[["open", "Open to anyone"], ["invite", "Invite code needed"], ["closed", "Closed"]].map(([key, label]) => `<option value="${key}"${key === s.signup ? " selected" : ""}>${label}</option>`).join("")}</select>`))}
+${box("uploads", "Upload limits", "For each video. 0 minutes means any length.", field("Largest file (MB)", numberInput("videoMb", s.videoMb, 1, 51200)) + field("Longest video (minutes)", numberInput("videoMinutes", s.videoMinutes, 0, 1440)))}
+${box("features", "Features", "Turning one off hides it. Nothing is deleted.", FEATURES.map(([key, label]) => check(key, label, s[key])).join(""))}
+${box("maintenance", "Maintenance mode", "Only admins and moderators can use the site while it is on.", check("maintenance", "Maintenance mode is on", s.maintenance) + field("Message for visitors", area("maintenanceMessage", s.maintenanceMessage, 500)))}
+${box("blocked", "Blocked words and names", "One per line. Words are refused in comments, posts, titles and descriptions. Names can't be taken as a username, handle or channel name.", field("Words", area("blockedWords", s.blockedWords, 10_000)) + field("Names", area("blockedNames", s.blockedNames, 10_000)))}
+${box("source", "Source code", `Where the sidebar's Source button goes. MeowTube is AGPL-3.0: if this instance runs changed code, link to your fork. Leave it empty for ${escape(DEFAULT_SOURCE_URL)}.`, field("Source code link", `<input name="source" type="url" maxlength="500" value="${escape(s.source_url)}">`))}
+</div>
+<h2>Invite codes</h2><p class="dim small">Used when sign-up mode is "Invite code needed".</p>
+<form class="box strike" method="post" action="/admin?page=settings"><input type="hidden" name="action" value="invite">${field("Accounts it can make", numberInput("uses", 1, 1, 1000))}<button class="btn">Make a code</button></form>
+${invites.map((i) => `<div class="row"><span><code>${escape(i.code)}</code> <span class="dim small">· ${i.uses} left · ${when(i.created_at)}</span></span>${button("settings", "invite-delete", i.code, "Delete")}</div>`).join("")}
+<h2>Backups</h2>
+${box("backups", "Schedule", `Copies of the database, kept in ${escape(backupDirectory)}. Uploaded videos and pictures are not in them. 0 hours turns the schedule off.`, field("Every (hours)", numberInput("backupHours", s.backupHours, 0, 720)) + field("How many to keep", numberInput("backupKeep", s.backupKeep, 1, 100)))}
+<form method="post" action="/admin?page=settings" class="actions" style="margin-top:12px"><input type="hidden" name="action" value="backup-now"><button class="btn">Back up now</button></form>
+${backups.map((b) => `<div class="row"><span>${escape(b.name)}</span><span class="dim small">${(b.size / 1024 / 1024).toFixed(1)} MB</span></div>`).join("") || `<p class="dim small">No backups yet.</p>`}`;
+}
+
 const VIEWS: Record<Page, (tab: string) => string> = {
+	settings: settingsPage,
 	overview() {
 		const viewed = db.query("SELECT id, title, views FROM videos ORDER BY views DESC LIMIT 5").all() as { id: string; title: string; views: number }[];
 		const newest = db.query("SELECT id, is_admin, banned FROM users ORDER BY created_at DESC LIMIT 5").all() as { id: string; is_admin: number; banned: number }[];
@@ -258,7 +374,7 @@ const VIEWS: Record<Page, (tab: string) => string> = {
 		return table("Search comment, account, video or post", ["Account", "Comment", "On", "Date", "Actions"], comments.map((c) => [person(c.user_id, standing(c)), escape(c.body), onPage(c.kind, c.video_id, c.title), when(c.created_at), removeCommentButton("comments", c.id)]), "No comments.");
 	},
 	accounts() {
-		const users = db.query("SELECT u.id, u.username, u.created_at, u.is_admin, u.banned, (SELECT count(*) FROM videos WHERE user_id = u.id) AS videos FROM users u ORDER BY u.created_at DESC LIMIT 500").all() as any[];
+		const users = db.query("SELECT u.id, u.username, u.created_at, u.is_admin, u.banned, u.is_moderator, (SELECT count(*) FROM videos WHERE user_id = u.id) AS videos FROM users u ORDER BY u.created_at DESC LIMIT 500").all() as any[];
 		return table("Search accounts", ["Account", "Videos", "Joined", "Actions"], users.map((u) => [
 			person(u.id, standing(u)), String(u.videos), when(u.created_at),
 			u.is_admin ? "" : u.banned ? button("accounts", "unban", u.id, "Restore") : suspendButton("accounts", u.id, u.username, "Suspend"),
@@ -341,7 +457,7 @@ function strikeList(strikes: Strike[], back?: string) {
 }
 
 function profile(userId: string, viewer: string): string {
-	const user = db.query("SELECT id, username, created_at, is_admin, banned, business_email, (SELECT count(*) FROM videos WHERE user_id = users.id) AS videos, (SELECT count(*) FROM sessions WHERE user_id = users.id AND expires_at > ?) AS sessions FROM users WHERE id = ?").get(Date.now(), userId) as any;
+	const user = db.query("SELECT id, username, created_at, is_admin, is_moderator, banned, business_email, (SELECT count(*) FROM videos WHERE user_id = users.id) AS videos, (SELECT count(*) FROM sessions WHERE user_id = users.id AND expires_at > ?) AS sessions FROM users WHERE id = ?").get(Date.now(), userId) as any;
 	if (!user) return `<p class="empty">No such account.</p>`;
 	const c = channel(userId);
 	const back = `accounts&id=${encodeURIComponent(userId)}`;
@@ -352,6 +468,7 @@ function profile(userId: string, viewer: string): string {
 		user.is_admin ? "" : user.banned ? button(back, "unban", userId, "Restore") : suspendButton(back, userId, user.username, "Suspend"),
 		user.sessions ? button(back, "signout", userId, "Sign out everywhere", `Sign ${user.username} out of every browser?`) : "",
 		user.is_admin ? (user.username === viewer ? "" : button(back, "demote", userId, "Remove admin", `Take the admin role from ${user.username}?`)) : user.banned ? "" : button(back, "promote", userId, "Make admin", `Make ${user.username} an admin? They get everything in this panel.`),
+		user.is_admin || (user.banned && !user.is_moderator) ? "" : user.is_moderator ? button(back, "unmoderator", userId, "Remove moderator", `Take the moderator role from ${user.username}?`) : button(back, "moderator", userId, "Make moderator", `Make ${user.username} a moderator? They can handle reports, remove content and suspend accounts.`),
 		(db.query("SELECT partner FROM users WHERE id = ?").get(userId) as { partner: number }).partner
 			? button(back, "unpartner", userId, "Remove Partner", `Take ${user.username} out of the Partner Program?`)
 			: button(back, "partner", userId, "Make Partner", `Put ${user.username} in the YouTube Partner Program?`),
@@ -380,10 +497,11 @@ ${field("Blocked countries (claims and legal complaints, like DE, JP)", input("c
 <h2>Comments</h2>${comments.length ? comments.map((m) => `<div class="row"><span>“${escape(m.body)}” <span class="dim small">· on ${onPage(m.kind, m.video_id, m.title)} · ${when(m.created_at)}</span></span>${removeCommentButton(back, m.id)}</div>`).join("") : `<p class="dim">No comments.</p>`}`;
 }
 
-function render(page: Page, tab: string, done: string | null, account: string | null, viewer: string): string {
+function render(page: Page, tab: string, done: string | null, account: string | null, viewer: string, admin: boolean): string {
 	const open = number("SELECT count(*) AS n FROM reports");
 	const link = (name: Page) => `<a href="/admin?page=${name}"${name === page ? ' aria-current="page"' : ""}>${icon(PAGES[name].icon)}${PAGES[name].title}${name === "reports" && open ? `<span class="count">${open}</span>` : ""}</a>`;
-	const nav = GROUPS.map(([title, pages]) => (title ? `<div class="group">${title}</div>` : "") + pages.map(link).join("")).join("");
+	const nav = GROUPS.map(([title, pages]) => [title, pages.filter((name) => admin || MODERATOR_PAGES.includes(name))] as const).filter(([, pages]) => pages.length)
+		.map(([title, pages]) => (title ? `<div class="group">${title}</div>` : "") + pages.map(link).join("")).join("");
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${PAGES[page].title} - MeowTube admin</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..24,400,0,0"><style>${STYLE}</style></head><body><div class="app">
 <nav aria-label="Admin pages"><a class="logo" href="/" title="Back to MeowTube" aria-label="Back to MeowTube">${LOGO}</a>${nav}</nav>
@@ -405,18 +523,22 @@ export async function adminRoute(request: Request): Promise<Response | undefined
 	if (url.pathname !== "/admin") return undefined;
 	const user = await currentUser(request);
 	// The page does not admit to existing for anyone else.
-	if (!user || !isAdmin(user.id)) return new Response("Not found", { status: 404 });
+	if (!user || !isStaff(user.id)) return new Response("Not found", { status: 404 });
+	const admin = isAdmin(user.id);
 	if (request.method === "POST") {
 		if (request.headers.get("origin") !== url.origin) return new Response("Forbidden", { status: 403 });
 		const data = await request.formData();
 		const action = String(data.get("action"));
 		const id = String(data.get("id"));
-		const done = action === "edit" ? editProfile(id, data, user.username)
+		if (!admin && (!MODERATOR_ACTIONS.includes(action) || (action === "ban" && isModerator(id)))) return new Response("Forbidden", { status: 403 });
+		const done = ["settings", "invite", "invite-delete", "backup-now"].includes(action) ? await settingsAction(action, data, user.username)
+			: action === "edit" ? editProfile(id, data, user.username)
 			: action === "strike" ? await addStrike(id, data, user.username)
 			: (await moderate(action, id, user.username), action);
 		url.searchParams.set("done", done ?? "");
 		return new Response(null, { status: 303, headers: { location: url.pathname + url.search } });
 	}
-	const wanted = url.searchParams.get("page") ?? "overview", tab = url.searchParams.get("tab") ?? "open";
-	return new Response(render(Object.hasOwn(PAGES, wanted) ? wanted as Page : "overview", TABS.includes(tab) ? tab : "open", url.searchParams.get("done"), url.searchParams.get("id"), user.username), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
+	const asked = url.searchParams.get("page") ?? "overview";
+	const wanted = admin || MODERATOR_PAGES.includes(asked) ? asked : "reports", tab = url.searchParams.get("tab") ?? "open";
+	return new Response(render(Object.hasOwn(PAGES, wanted) ? wanted as Page : "overview", TABS.includes(tab) ? tab : "open", url.searchParams.get("done"), url.searchParams.get("id"), user.username, admin), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
 }

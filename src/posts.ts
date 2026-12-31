@@ -1,6 +1,7 @@
 // Community posts: a channel owner's own, and the ones viewers write on their channel.
 import { existsSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { hasBlockedWord, settings } from "./settings";
 import { db, mediaDirectory } from "./db";
 import { closeReports } from "./social";
 import { uploadBlock } from "./strikes";
@@ -23,8 +24,8 @@ const VIEWS: Record<View, string> = { published: LIVE, scheduled: `p.created_at 
 
 export const channelOf = (post: { user_id: string; channel_id: string | null }) => post.channel_id ?? post.user_id;
 export const extraOf = (post: { extra: string }) => JSON.parse(post.extra) as Extra;
-export const postsOn = (channelUserId: string, viewer = "", view: View = "published") => db.query(`${SELECT} AND coalesce(p.channel_id, p.user_id) = ?2 AND ${VIEWS[view]} ORDER BY p.created_at DESC, p.rowid DESC LIMIT 200`).all(viewer, channelUserId) as Post[];
-export const postById = (id: string, viewer = "") => db.query(`${SELECT} AND p.id = ?2`).get(viewer, id) as Post | null;
+export const postsOn = (channelUserId: string, viewer = "", view: View = "published") => !settings().posts ? [] : db.query(`${SELECT} AND coalesce(p.channel_id, p.user_id) = ?2 AND ${VIEWS[view]} ORDER BY p.created_at DESC, p.rowid DESC LIMIT 200`).all(viewer, channelUserId) as Post[];
+export const postById = (id: string, viewer = "") => !settings().posts ? null : db.query(`${SELECT} AND p.id = ?2`).get(viewer, id) as Post | null;
 
 // Picture n of a post, or the picture of answer n.
 export const postImage = (postId: string, n: number) => n ? `post-${postId}-${n}` : `post-${postId}`;
@@ -39,6 +40,7 @@ export type Attachment = { images?: unknown[]; options?: { text?: unknown; image
 
 // Returns why not, or nothing once posted. A strike that pauses uploads pauses posts too.
 export function addPost(userId: string, text: unknown, { id = crypto.randomUUID() as string, channelId = userId, images, options, correct, explanation, video, publishAt }: Attachment & { id?: string; channelId?: string } = {}): string | undefined {
+	if (!settings().posts) return "Posts are turned off.";
 	const blocked = uploadBlock(userId);
 	if (blocked) return blocked.replace("upload", "post");
 	const body = typeof text === "string" ? text.trim() : "";
@@ -65,6 +67,7 @@ export function addPost(userId: string, text: unknown, { id = crypto.randomUUID(
 		if (!db.query("SELECT 1 FROM videos WHERE id = ? AND file_size > 0 AND draft = 0 AND privacy != 'VIDEO_PRIVACY_PRIVATE'").get(String(video))) return "That video isn't available to share.";
 		extra.video = String(video);
 	}
+	if (hasBlockedWord(body, explanation, ...(options?.map((o) => o.text) ?? []))) return "That post has a blocked word.";
 	const now = Date.now();
 	if (publishAt !== undefined && !(publishAt > now && publishAt < now + 366 * 86_400_000)) return "Pick a time in the next year.";
 

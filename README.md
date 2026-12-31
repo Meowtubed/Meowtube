@@ -49,6 +49,7 @@ For a private name such as `meowtube.home.arpa`, Caddy signs the certificate its
 | `DATABASE_PATH` | SQLite file | `data/meowtube.sqlite` |
 | `DATABASE_URL` | Use PostgreSQL instead of SQLite (needs `libpq`) | unset |
 | `MEDIA_DIR` | Uploaded videos and pictures | `media` |
+| `BACKUP_DIR` | Database backups made from the admin panel | `backups` next to the database |
 | `SERVICE` | `web`, `studio`, `media` or `all` | `all` |
 | `MEDIA_URL` | Where web and Studio send media requests | unset |
 | `MEDIA_PORT` | Media service port | `3002` |
